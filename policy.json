@@ -73,6 +73,22 @@
     },
     "TT-V1": {
       "kind": "verify"
+    },
+    "TT-F1": {
+      "kind": "fix",
+      "target": "TT-1",
+      "finding": "TT-A1-1",
+      "paths": [
+        "src/slugify.js",
+        "tests/unit/slugify.test.mjs"
+      ],
+      "packages": [],
+      "attackTests": {
+        "tests/attack/TT-1/TT-A1-1.test.mjs": {
+          "tests": null,
+          "sha256": "8157a8680e3abaff9d69dec6acba8a2038d9ed14e5abdf98f463db8336207d41"
+        }
+      }
     }
   }
 }
