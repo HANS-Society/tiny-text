@@ -1,0 +1,168 @@
+name: factory/gate
+# The checks every pull request must pass. A pull request from a fork runs this file from its own merge
+# commit, so a pull request that edits it proves nothing: factory/scope on our server fails any pull request that
+# touches .github/ or .factory/, and merging needs both checks.
+# The gate's scripts come from main (the merge commit's first parent), never from the pull request. Its policy comes
+# from the branch `policy` of this repository, fetched by address before any submitted code runs: a pull request only
+# ever targets main, so it cannot change the policy, and neither can a fork or a branch name.
+# Submitted code runs only as `nobody`, with the network off. The job's token can do nothing, and nothing reads it:
+# the pull request is fetched by hand, with no credential (actions/checkout would run git again, with the token, when
+# the job ends). After submitted code has run, the job starts no program it finds through PATH. No secrets, no caches,
+# actions pinned by commit, every step's shell by its full path.
+on:
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened, ready_for_review]
+permissions: {}
+concurrency:
+  group: factory-gate-${{ github.event.pull_request.number }}
+  cancel-in-progress: true
+defaults:
+  run:
+    shell: /usr/bin/bash --noprofile --norc -eo pipefail {0}
+jobs:
+  gate:
+    name: factory/gate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: 24
+          check-latest: true
+      # GitHub's image leaves folders on PATH, and folders above them, writable by every user: a program planted
+      # there would be started later by this job, as the runner's user, with the network on. So before anything runs
+      # as `nobody`: a copy of node that only root can change, then every folder on PATH (this job's and sudo's) and
+      # every folder above it is closed to other users, and `nobody` is asked about each one. One it can still write
+      # ends the run.
+      - name: Close the tools to other users
+        run: |
+          trap 'echo "::error title=factory/gate::Closing the tools failed at: $BASH_COMMAND"' ERR
+          sudo -n install -d -m 755 -o root -g root /usr/lib/factory-gate
+          sudo -n install -m 755 -o root -g root "$(command -v node)" /usr/lib/factory-gate/node
+          folders=()
+          IFS=: read -ra entries <<< "$PATH:$(sudo -n printenv PATH):/usr/lib/factory-gate"
+          for entry in "${entries[@]}"; do
+            if [ "${entry:0:1}" != / ]; then echo "::error title=factory/gate::PATH holds a folder that is not a full path."; exit 1; fi
+            for d in "$entry" "$(realpath -m -- "$entry")"; do
+              while [ "$d" != / ]; do folders+=("$d"); d="$(dirname -- "$d")"; done
+            done
+          done
+          mapfile -t folders < <(printf '%s\n' / "${folders[@]}" | sort -u)
+          for d in "${folders[@]}"; do
+            if sudo -n test -d "$d" && ! sudo -n test -L "$d"; then sudo -n chmod o-w -- "$d"; sudo -n setfacl -b -- "$d"; fi
+          done
+          as_nobody="sudo -n /usr/bin/setpriv --reuid=nobody --regid=$(id -gn nobody) --clear-groups --no-new-privs --"
+          for d in "${folders[@]}"; do
+            if $as_nobody /usr/bin/test -w "$d"; then echo "::error title=factory/gate::Another user can still write $d."; exit 1; fi
+          done
+          echo "${#folders[@]} folders closed to other users."
+      # The merge commit of this run and its parents, by address, with no credential and none of the user's or the
+      # system's git config, https only, no redirect. For a pull request, github.repository is always the base
+      # repository, fork or not.
+      - name: Fetch the pull request
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          case "$REPO" in HANS-Society/*) ;; *) echo "::error title=factory/gate::This gate runs only in a HANS-Society repository."; exit 1 ;; esac
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          safe="-c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false -c credential.helper= -c core.hooksPath=/dev/null -c core.fsmonitor=false"
+          mkdir -m 755 /tmp/factory-gate
+          git $safe init -q --template= /tmp/factory-gate/tree
+          if ! git $safe -C /tmp/factory-gate/tree fetch -q --no-tags --depth=2 "https://github.com/$REPO.git" "$GITHUB_SHA"; then
+            echo "::error title=factory/gate::The pull request could not be fetched. Run the check again later, and tell HANS if it still fails."; exit 1
+          fi
+          git $safe -C /tmp/factory-gate/tree update-ref --no-deref HEAD "$GITHUB_SHA"
+      # The gate's scripts from main, then the pull request's tree written by them from git's objects: no checkout, so
+      # no filter, no hook and no link; a link or a submodule in the pull request is named by the hygiene step.
+      - name: Take the gate from main
+        run: |
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          safe="-c protocol.allow=never -c core.hooksPath=/dev/null -c core.fsmonitor=false"
+          mkdir trusted
+          git $safe -C /tmp/factory-gate/tree archive --format=tar HEAD^1 .factory | tar -x -C trusted
+          /usr/lib/factory-gate/node --disable-sigusr1 trusted/.factory/gate.mjs --ci --write-tree --repo /tmp/factory-gate/tree
+      - name: Fetch the policy
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          export GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          safe="-c protocol.allow=never -c protocol.https.allow=always -c http.followRedirects=false -c credential.helper= -c core.hooksPath=/dev/null -c core.fsmonitor=false"
+          if git $safe init -q --bare --template= "$RUNNER_TEMP/policy.git" \
+            && git $safe -C "$RUNNER_TEMP/policy.git" fetch -q --no-tags --depth=1 "https://github.com/$REPO.git" +refs/heads/policy:refs/heads/policy \
+            && git $safe -C "$RUNNER_TEMP/policy.git" cat-file blob refs/heads/policy:policy.json > trusted/policy.json; then
+            rm -rf "$RUNNER_TEMP/policy.git"
+          else
+            echo "::error title=factory/gate::The policy could not be read from the policy branch of $REPO. HANS publishes it, and nothing in a pull request can change it: run the check again later, and tell HANS if it still fails."
+            exit 1
+          fi
+      - name: Hygiene, paths, packages (no submitted code runs)
+        env:
+          FACTORY_HEAD_REF: ${{ github.head_ref }}
+        run: /usr/lib/factory-gate/node --disable-sigusr1 trusted/.factory/gate.mjs --ci --phase static --repo /tmp/factory-gate/tree --base HEAD^1 --policy trusted/policy.json
+      # npm never runs in the pull request's tree (an .npmrc there could make it start code), and never as the
+      # runner's user. The gate copies only package.json and package-lock.json to an empty folder, and only when the
+      # lockfile lists a package (the step above has checked each one against the policy). Only `nobody` can write that
+      # folder. npm runs there as `nobody` (no groups, no new privileges, no sudo), with an empty environment and its
+      # home and cache in that folder, scripts off, and every source but the registry refused. If this runner's npm
+      # does not know one of those settings, the step fails: an older npm only warns about a flag it does not know.
+      # Afterwards every process of `nobody` is killed (`kill -KILL -- -1`: the runner's kill reads `-s KILL -- -1` as
+      # signal 1 and no process), and one that is still there ends the run. Anything in node_modules that is not a
+      # file or a folder is deleted, and node_modules moves into the tree owned by root, so no one but root can change
+      # it. Nothing to install: no npm.
+      - name: Install the listed packages (scripts off, as nobody, registry only)
+        run: |
+          box="$(mktemp -d /tmp/factory-npm.XXXXXX)"
+          mkdir "$box/home"
+          /usr/lib/factory-gate/node --disable-sigusr1 trusted/.factory/gate.mjs --ci --prepare-install "$box/install" --repo /tmp/factory-gate/tree
+          if [ -f "$box/install/package-lock.json" ]; then
+            for setting in allow-git allow-remote allow-file allow-directory; do
+              case "$(env -i -C "$box/install" PATH="$PATH" HOME="$box/home" npm config get "$setting")" in
+                all|none|root) ;;
+                *) echo "::error title=factory/gate::This runner's npm does not know the setting $setting, so the install cannot be held to the npm registry."; exit 1 ;;
+              esac
+            done
+            group="$(id -gn nobody)"
+            sudo -n chown -R "nobody:$group" "$box"
+            as_nobody="sudo -n $(command -v setpriv) --reuid=nobody --regid=$group --clear-groups --no-new-privs --"
+            $as_nobody env -i -C "$box/install" PATH="$PATH" HOME="$box/home" \
+              npm ci --ignore-scripts --no-audit --no-fund --allow-git=none --allow-remote=none --allow-file=none --allow-directory=none
+            $as_nobody kill -KILL -- -1 || true
+            for try in 1 2 3 4 5; do pgrep -u nobody > /dev/null || break; sleep 0.5; done
+            if pgrep -u nobody > /dev/null; then echo "::error title=factory/gate::A process of nobody outlived the install."; exit 1; fi
+            if sudo -n test -L "$box/install/node_modules" || ! sudo -n test -d "$box/install/node_modules"; then
+              echo "::error title=factory/gate::npm did not leave a node_modules folder."; exit 1
+            fi
+            sudo -n find "$box/install/node_modules" ! -type f ! -type d -delete
+            sudo -n chown -R root:root "$box/install/node_modules"
+            sudo -n chmod -R a+rX,go-w "$box/install/node_modules"
+            sudo -n mv "$box/install/node_modules" /tmp/factory-gate/tree/node_modules
+          fi
+          sudo -n rm -rf "$box"
+      # Our folders closed to other users; the tree opened to them (read only). From here on node is root's copy and
+      # PATH holds root's folders only. The gate runs as the runner's user without its groups (no docker group),
+      # network off (a new network namespace), empty environment. It starts each piece of submitted code with
+      # `sudo setpriv --reuid=nobody --clear-groups --no-new-privs`, so that code can use neither sudo nor any setuid
+      # program, cannot signal the gate, and cannot write the tree, node_modules or the gate's own files.
+      # Whatever it did, every process of `nobody` is then killed (one still there fails the run), so nothing it
+      # left can act in a later step.
+      - name: Build, tests, findings, coverage (network off, submitted code as nobody)
+        env:
+          FACTORY_HEAD_REF: ${{ github.head_ref }}
+        run: |
+          trap 'echo "::error title=factory/gate::Setting up the checks failed at: $BASH_COMMAND"' ERR
+          export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+          node=/usr/lib/factory-gate/node
+          chmod 700 "$GITHUB_WORKSPACE" "$RUNNER_TEMP"
+          mkdir -m 700 "$RUNNER_TEMP/home"
+          sudo -n chmod -R a+rX,go-w /tmp/factory-gate/tree
+          trap - ERR
+          status=0
+          sudo -n unshare --net -- \
+            setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups -- \
+            env -i PATH="$PATH" HOME="$RUNNER_TEMP/home" FACTORY_HEAD_REF="$FACTORY_HEAD_REF" \
+            "$node" --disable-sigusr1 trusted/.factory/gate.mjs --ci --phase run --repo /tmp/factory-gate/tree --base HEAD^1 --policy trusted/policy.json --child-user nobody || status=$?
+          sudo -n setpriv --reuid=nobody --regid="$(id -gn nobody)" --clear-groups --no-new-privs -- kill -KILL -- -1 || true
+          for try in 1 2 3 4 5; do pgrep -u nobody > /dev/null || break; sleep 0.5; done
+          if pgrep -u nobody > /dev/null; then echo "::error title=factory/gate::A process of nobody outlived the checks."; status=1; fi
+          exit "$status"
